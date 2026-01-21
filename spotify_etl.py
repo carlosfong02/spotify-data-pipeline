@@ -1,94 +1,130 @@
-# spotify_etl.py (versión mejorada)
-
 import os
 import base64
-import json
 import pandas as pd
 import sqlite3
 from requests import post, get
 from dotenv import load_dotenv
 
+
+# Carga de llaves de autenticación
 load_dotenv()
 client_id = os.getenv("SPOTIPY_CLIENT_ID")
 client_secret = os.getenv("SPOTIPY_CLIENT_SECRET")
 playlist_id = os.getenv("PLAYLIST_ID")
 
+# Spotify requiere client_id y client_secret codificados en Base64 (no acepta strings)
+    # .encode - Conversión string a bytes
+    # Codifica a Base64 y vuelve a string para enviarlo al Header
 def get_token():
     auth_string = client_id + ":" + client_secret
     auth_bytes = auth_string.encode("utf-8")
     auth_base64 = str(base64.b64encode(auth_bytes), "utf-8")
 
     url = "https://accounts.spotify.com/api/token"
-    headers = {"Authorization": "Basic " + auth_base64, "Content-Type": "application/x-www-form-urlencoded"}
+    
+    # Headers obligatorios: Autorización y Tipo de contenido
+    headers = {
+        "Authorization": "Basic " + auth_base64,
+        "Content-Type": "application/x-www-form-urlencoded"
+    }
     data = {"grant_type": "client_credentials"}
+    
+    # POST envía los datos para recibir el token de acceso
     result = post(url, headers=headers, data=data)
     
+    # Verifica si la respuesta del servidor fue exitosa (200 significa "Correcto")
+    # result.json() convierte la respuesta de texto en un diccionario de Python
     if result.status_code == 200:
         return result.json().get("access_token")
-    print("Error al obtener el token:", result.json())
-    return None
+    else:
+        print(f"Error Auth ({result.status_code}):", result.json())
+        return None
 
+# Header estándar para autorizar peticiones siguientes
+    # "Bearer" Es el formato obligatorio de Spotify
 def get_auth_header(token):
     return {"Authorization": "Bearer " + token}
 
+
+#Extracción: Obtiene las canciones de la playlist.
 def get_playlist_tracks(token, playlist_id):
+
     url = f"https://api.spotify.com/v1/playlists/{playlist_id}"
+    
     headers = get_auth_header(token)
+    # GET solicita lectura de la playlist
     result = get(url, headers=headers)
     
     if result.status_code == 200:
+        # JSON: Playlist -> Tracks -> Items
         return result.json().get("tracks", {}).get("items")
-    print("Error al obtener las canciones:", result.json())
-    return None
+    else:
+        print(f"Error Request ({result.status_code}):", result.json())
+        return None
 
+
+# Transformación: Limpieza y estructuración de datos
 def transform_tracks_to_dataframe(tracks):
     if not tracks:
-        return pd.DataFrame() # Devuelve un DataFrame vacío si no hay canciones
-
+        return pd.DataFrame()
+    
     song_list = []
-    for track_item in tracks:
-        if not track_item or not track_item.get('track'):
-            continue # Salta canciones nulas o con formato inesperado
-            
-        track_info = track_item['track']
-        artist_names = ', '.join([artist['name'] for artist in track_info.get('artists', [])])
+    for item in tracks:
+        # Validación de integridad de datos
+        if not item or not item.get('track'):
+            continue 
         
+        track = item['track']
+        
+        # Se extraen todos los artistas en una sola cadena de texto
+        artist_names = ', '.join([artist['name'] for artist in track.get('artists', [])])
+        
+        # Construción del diccionario
+        # .get() para evitar errores (KeyError) si algún campo viene vacío desde la API
         song_data = {
-            'Nombre Canción': track_info.get('name'),
-            'Artistas': artist_names,
-            'Álbum': track_info.get('album', {}).get('name'),
-            'Fecha Lanzamiento': track_info.get('album', {}).get('release_date'),
-            'Popularidad': track_info.get('popularity')
+            'nombre_cancion': track.get('name'),
+            'artistas': artist_names,
+            # Si 'album' no existe, devuelve un diccionario vacío {} para que el segundo parámetro no falle
+            'album': track.get('album', {}).get('name'),
+            'fecha_lanzamiento': track.get('album', {}).get('release_date'),
+            'popularidad': track.get('popularity'),
+            'duracion_ms': track.get('duration_ms')
         }
         song_list.append(song_data)
         
     return pd.DataFrame(song_list)
 
-def load_df_to_db(df, db_name='spotify_playlist.db', table_name='my_playlist'):
+
+# Carga (Load): Guarda el DataFrame en SQLite
+def load_df_to_db(df, db_name='spotify_analytics.db'):
+
     if df.empty:
-        print("El DataFrame está vacío, no se cargaron datos.")
-        return False
+        print("No hay datos para cargar.")
+        return
 
     try:
         conn = sqlite3.connect(db_name)
-        df.to_sql(table_name, conn, if_exists='replace', index=False)
+        # Borra la tabla vieja y crea una nueva en cada ejecución
+        df.to_sql('fact_playlist', conn, if_exists='replace', index=False)
         conn.close()
-        print(f"¡Datos cargados con éxito en la tabla '{table_name}' de la base de datos '{db_name}'!")
-        return True
+        print(f" {len(df)} canciones cargadas en '{db_name}'")
     except Exception as e:
-        print(f"Ocurrió un error al cargar los datos: {e}")
-        return False
+        print(f" Error en base de datos: {e}")
 
-# --- Bloque principal de ejecución ---
+
+# Ejecución del Pipeline
 if __name__ == "__main__":
-    print("Iniciando pipeline ETL de Spotify...")
+    
+    # 1. Autenticación
     token = get_token()
     
+    # 2. Extracción
     if token:
-        tracks = get_playlist_tracks(token, playlist_id)
+        tracks_raw = get_playlist_tracks(token, playlist_id)
         
-        if tracks:
-            df_tracks = transform_tracks_to_dataframe(tracks)
-            load_df_to_db(df_tracks)
-    
-    print("Pipeline finalizado.")
+        # 3. Transformación
+        if tracks_raw:
+            df_cleaned = transform_tracks_to_dataframe(tracks_raw)
+            
+            # 4. Carga
+            load_df_to_db(df_cleaned)
